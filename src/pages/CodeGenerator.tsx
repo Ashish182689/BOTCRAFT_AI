@@ -221,45 +221,99 @@ void loop() {
 `;
 }
 
+function hasConfirmedRoverHardware(project: RobotProject): boolean {
+  const hasComponent = (type: string, namePattern: RegExp) =>
+    project.components.some(component =>
+      component.type === type && namePattern.test(component.name)
+    );
+
+  const hasDriveMotorPair = project.components.some(component =>
+    component.type === 'actuator' &&
+    component.quantity >= 2 &&
+    /\b(?:DC|TT)\s+Gear\s+Motor\b|\bTT\s+Motor\b/i.test(component.name)
+  );
+  const hasSevenPointFourVoltSupply = project.components.some(component =>
+    component.type === 'power' &&
+    /7\.4\s*V/i.test(`${component.name} ${component.specs?.Voltage ?? ''}`)
+  );
+
+  return project.category === 'mobile' &&
+    hasComponent('controller', /\bESP32\b/i) &&
+    (!project.controller || /\bESP32\b/i.test(project.controller)) &&
+    hasComponent('sensor', /\bHC[- ]?SR04\b/i) &&
+    hasComponent('driver', /\bL298N\b/i) &&
+    hasDriveMotorPair &&
+    hasSevenPointFourVoltSupply;
+}
+
 const CodeGenerator: React.FC = () => {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const projectId = searchParams.get('id');
   const [project, setProject] = useState<RobotProject | null>(null);
   const [code, setCode] = useState('');
+  const [resolvedProjectId, setResolvedProjectId] = useState<string | null>();
+  const [projectState, setProjectState] = useState<
+    'loading' | 'ready' | 'no-project' | 'not-found'
+  >('loading');
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
-    if (projectId) {
-      const p = getProject(projectId);
-      if (p) {
-        setProject(p);
-        const gen = p.category === 'mobile' ? generateRoverCode(p) : generateGenericCode(p);
-        setCode(p.generatedCode || gen);
-      }
+    setProject(null);
+    setCode('');
+    setSaved(false);
+
+    if (projectId === null) {
+      setProjectState('no-project');
+      setResolvedProjectId(null);
+      return;
     }
+
+    const loadedProject = projectId.trim() ? getProject(projectId) : null;
+    if (!loadedProject) {
+      setProjectState('not-found');
+      setResolvedProjectId(projectId);
+      return;
+    }
+
+    const generatedCode = loadedProject.generatedCode ||
+      (hasConfirmedRoverHardware(loadedProject)
+        ? generateRoverCode(loadedProject)
+        : generateGenericCode(loadedProject));
+
+    setProject(loadedProject);
+    setCode(generatedCode);
+    setProjectState('ready');
+    setResolvedProjectId(projectId);
   }, [projectId]);
 
+  const isCurrentProjectResolved = resolvedProjectId === projectId;
+  const currentProject = isCurrentProjectResolved ? project : null;
+  const currentCode = isCurrentProjectResolved ? code : '';
+  const currentProjectState = isCurrentProjectResolved ? projectState : 'loading';
+
   const handleCopy = () => {
-    navigator.clipboard.writeText(code);
+    if (!currentProject || !currentCode) return;
+    navigator.clipboard.writeText(currentCode);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
 
   const handleDownload = () => {
-    const blob = new Blob([code], { type: 'text/plain' });
+    if (!currentProject || !currentCode) return;
+    const blob = new Blob([currentCode], { type: 'text/plain' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${project?.name?.replace(/\s+/g, '_') ?? 'robot'}.ino`;
+    a.download = `${currentProject.name.replace(/\s+/g, '_')}.ino`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
   const handleSave = () => {
-    if (!project) return;
-    saveProject({ ...project, generatedCode: code });
+    if (!currentProject || !currentCode) return;
+    saveProject({ ...currentProject, generatedCode: currentCode });
     setSaved(true);
     setTimeout(() => setSaved(false), 1500);
   };
@@ -271,27 +325,41 @@ const CodeGenerator: React.FC = () => {
           <h2 className="text-xl font-bold text-white mb-1 flex items-center gap-2">
             <FileCode size={20} className="text-cyan-400" /> Code Generator
           </h2>
-          <p className="text-sm text-slate-500">{project?.name ?? 'No project — showing demo rover code'}</p>
+          <p className="text-sm text-slate-500">
+            {currentProject?.name ?? (currentProjectState === 'not-found' ? 'Project not found' : 'No project selected')}
+          </p>
         </div>
         <div className="flex gap-2">
-          <Button variant="secondary" size="sm" icon={copied ? <CheckCircle2 size={14} /> : <Copy size={14} />} onClick={handleCopy}>
+          <Button variant="secondary" size="sm" icon={copied ? <CheckCircle2 size={14} /> : <Copy size={14} />} onClick={handleCopy} disabled={!currentProject || !currentCode}>
             {copied ? 'Copied!' : 'Copy'}
           </Button>
-          <Button variant="secondary" size="sm" icon={<Download size={14} />} onClick={handleDownload}>
+          <Button variant="secondary" size="sm" icon={<Download size={14} />} onClick={handleDownload} disabled={!currentProject || !currentCode}>
             Download .ino
           </Button>
-          {project && (
-            <Button size="sm" icon={<ChevronRight size={14} />} onClick={() => navigate(`/validation?id=${project.id}`)}>
+          {currentProject && (
+            <Button size="sm" icon={<ChevronRight size={14} />} onClick={() => navigate(`/validation?id=${currentProject.id}`)}>
               Validation
             </Button>
           )}
         </div>
       </div>
 
-      <Alert type="warning" title="Code Disclaimer">
-        This code is generated by a local rule-based template engine. It has NOT been tested on physical hardware.
-        Always verify pin assignments, test incrementally, and review for safety before deployment.
-      </Alert>
+      {currentProjectState === 'not-found' && (
+        <Alert type="warning" title="Project not found">
+          This project ID is invalid or the project is no longer available. Select an existing project from the Robot Library.
+        </Alert>
+      )}
+      {currentProjectState === 'no-project' && (
+        <Alert type="info" title="No project selected">
+          Select a project from the Robot Library or open the Code Generator from a project workspace.
+        </Alert>
+      )}
+      {currentProject && currentCode && (
+        <Alert type="warning" title="Code Disclaimer">
+          This code is generated by a local rule-based template engine. It has NOT been tested on physical hardware.
+          Always verify pin assignments, test incrementally, and review for safety before deployment.
+        </Alert>
+      )}
 
       <div className="grid md:grid-cols-4 gap-4">
         {/* Info panel */}
@@ -309,7 +377,7 @@ const CodeGenerator: React.FC = () => {
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-600">Lines</span>
-                <span className="text-slate-400 font-mono">{code.split('\n').length}</span>
+                <span className="text-slate-400 font-mono">{currentCode.split('\n').length}</span>
               </div>
             </div>
           </Card>
@@ -343,14 +411,14 @@ const CodeGenerator: React.FC = () => {
                 <div className="w-3 h-3 rounded-full bg-green-500/60" />
               </div>
               <span className="text-xs text-slate-600 font-mono flex-1">
-                {project?.name?.replace(/\s+/g, '_') ?? 'rover'}.ino
+                {currentProject?.name.replace(/\s+/g, '_') ?? 'robot'}.ino
               </span>
-              <Button variant="ghost" size="sm" onClick={handleSave}>
+              <Button variant="ghost" size="sm" onClick={handleSave} disabled={!currentProject || !currentCode}>
                 {saved ? '✓ Saved' : 'Save to Project'}
               </Button>
             </div>
             <textarea
-              value={code}
+              value={currentCode}
               onChange={e => setCode(e.target.value)}
               className="w-full bg-[#060a14] text-[11px] text-slate-300 font-mono p-4 leading-relaxed resize-none focus:outline-none"
               style={{ minHeight: 500, tabSize: 2 }}

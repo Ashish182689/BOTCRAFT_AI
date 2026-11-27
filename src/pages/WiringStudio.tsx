@@ -44,12 +44,40 @@ function buildRoverWiring(): { nodes: WireNode[]; edges: WireEdge[] } {
   return { nodes, edges };
 }
 
+function hasConfirmedRoverHardware(project: RobotProject): boolean {
+  const hasComponent = (type: string, namePattern: RegExp) =>
+    project.components.some(component =>
+      component.type === type && namePattern.test(component.name)
+    );
+
+  const hasDriveMotorPair = project.components.some(component =>
+    component.type === 'actuator' &&
+    component.quantity >= 2 &&
+    /\b(?:DC|TT)\s+Gear\s+Motor\b|\bTT\s+Motor\b/i.test(component.name)
+  );
+  const hasSevenPointFourVoltSupply = project.components.some(component =>
+    component.type === 'power' &&
+    /7\.4\s*V/i.test(`${component.name} ${component.specs?.Voltage ?? ''}`)
+  );
+
+  return project.category === 'mobile' &&
+    hasComponent('controller', /\bESP32\b/i) &&
+    hasComponent('sensor', /\bHC[- ]?SR04\b/i) &&
+    hasComponent('driver', /\bL298N\b/i) &&
+    hasDriveMotorPair &&
+    hasSevenPointFourVoltSupply;
+}
+
 const WiringStudio: React.FC = () => {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const projectId = searchParams.get('id');
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [project, setProject] = useState<RobotProject | null>(null);
+  const [resolvedProjectId, setResolvedProjectId] = useState<string | null>();
+  const [wiringState, setWiringState] = useState<
+    'checking' | 'demo' | 'available' | 'unsupported' | 'not-found'
+  >('checking');
   const [nodes, setNodes] = useState<WireNode[]>([]);
   const [edges, setEdges] = useState<WireEdge[]>([]);
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
@@ -57,20 +85,40 @@ const WiringStudio: React.FC = () => {
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
 
   useEffect(() => {
-    if (projectId) {
-      const p = getProject(projectId);
-      if (p) {
-        setProject(p);
-        const { nodes: n, edges: e } = buildRoverWiring();
-        setNodes(n);
-        setEdges(e);
-      }
-    } else {
-      // Demo mode
-      const { nodes: n, edges: e } = buildRoverWiring();
-      setNodes(n);
-      setEdges(e);
+    setProject(null);
+    setNodes([]);
+    setEdges([]);
+    setSelectedNode(null);
+    setDraggingNode(null);
+
+    if (projectId === null) {
+      setWiringState('demo');
+      const { nodes: demoNodes, edges: demoEdges } = buildRoverWiring();
+      setNodes(demoNodes);
+      setEdges(demoEdges);
+      setResolvedProjectId(null);
+      return;
     }
+
+    const savedProject = projectId.trim() ? getProject(projectId) : null;
+    if (!savedProject) {
+      setWiringState('not-found');
+      setResolvedProjectId(projectId);
+      return;
+    }
+
+    setProject(savedProject);
+    if (!hasConfirmedRoverHardware(savedProject)) {
+      setWiringState('unsupported');
+      setResolvedProjectId(projectId);
+      return;
+    }
+
+    setWiringState('available');
+    const { nodes: roverNodes, edges: roverEdges } = buildRoverWiring();
+    setNodes(roverNodes);
+    setEdges(roverEdges);
+    setResolvedProjectId(projectId);
   }, [projectId]);
 
   useEffect(() => {
@@ -174,6 +222,9 @@ const WiringStudio: React.FC = () => {
 
   const selectedNodeObj = nodes.find(n => n.id === selectedNode);
   const connectedEdges = edges.filter(e => e.from === selectedNode || e.to === selectedNode);
+  const currentWiringState = resolvedProjectId === projectId ? wiringState : 'checking';
+  const currentProject = resolvedProjectId === projectId ? project : null;
+  const canShowWiring = currentWiringState === 'demo' || currentWiringState === 'available';
 
   const pinoutInfo: Record<string, string[]> = {
     esp32: ['GPIO5 → TRIG (HC-SR04)', 'GPIO18 → ECHO (HC-SR04)', 'GPIO26 → IN1 (L298N)', 'GPIO27 → IN2 (L298N)', 'GPIO14 → IN3 (L298N)', 'GPIO12 → IN4 (L298N)', 'VIN ← +5V (from regulator)', 'GND → Common GND'],
@@ -192,21 +243,37 @@ const WiringStudio: React.FC = () => {
           <h2 className="text-xl font-bold text-white mb-1 flex items-center gap-2">
             <Zap size={20} className="text-cyan-400" /> Wiring Studio
           </h2>
-          <p className="text-sm text-slate-500">{project?.name ?? 'Obstacle-Avoiding Rover — Demo Wiring'}</p>
+          <p className="text-sm text-slate-500">
+            {currentProject?.name ?? (currentWiringState === 'not-found' ? 'Project not found' : currentWiringState === 'checking' ? 'Loading project…' : 'Obstacle-Avoiding Rover — Demo Wiring')}
+          </p>
         </div>
-        {project && (
-          <Button size="sm" icon={<ChevronRight size={14} />} onClick={() => navigate(`/codegen?id=${project.id}`)}>
+        {currentProject && (
+          <Button size="sm" icon={<ChevronRight size={14} />} onClick={() => navigate(`/codegen?id=${currentProject.id}`)}>
             Code Generator
           </Button>
         )}
       </div>
 
-      <Alert type="warning" title="Electrical Safety Notice">
-        Always double-check wiring against component datasheets before powering on. 
-        HC-SR04 ECHO pin outputs 5V — use a voltage divider or level shifter before connecting to ESP32 (3.3V GPIO).
-      </Alert>
+      {currentWiringState === 'unsupported' && (
+        <Alert type="info">
+          Project-specific wiring is not available yet. Configure and verify the hardware components before generating a wiring diagram.
+        </Alert>
+      )}
 
-      <div className="grid lg:grid-cols-4 gap-4">
+      {currentWiringState === 'not-found' && (
+        <Alert type="warning" title="Project not found">
+          This project ID is invalid or the project is no longer available. Select an existing project from the Robot Library.
+        </Alert>
+      )}
+
+      {canShowWiring && (
+        <>
+          <Alert type="warning" title="Electrical Safety Notice">
+            Always double-check wiring against component datasheets before powering on.
+            HC-SR04 ECHO pin outputs 5V — use a voltage divider or level shifter before connecting to ESP32 (3.3V GPIO).
+          </Alert>
+
+          <div className="grid lg:grid-cols-4 gap-4">
         {/* Canvas */}
         <div className="lg:col-span-3">
           <Card className="p-0 overflow-hidden">
@@ -287,7 +354,9 @@ const WiringStudio: React.FC = () => {
             Wiring diagram is schematic only. Refer to component datasheets for exact pin numbers and ratings.
           </div>
         </div>
-      </div>
+          </div>
+        </>
+      )}
     </div>
   );
 };
